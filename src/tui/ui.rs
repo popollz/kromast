@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use crate::contig::Contig;
 use crate::trace::{peak_fraction, resample, sample_window};
 use crate::tui::app::{App, Lane};
+use crate::tui::fasta::FastaMenu;
 use crate::tui::open::{DirItem, ItemKind, OpenKind, OpenMenu, Stage};
 
 const ACCENT: Color = Color::Rgb(120, 200, 255);
@@ -39,12 +40,21 @@ pub fn draw(frame: &mut Frame, app: &App) {
         .split(area);
         header(frame, rows[0], app);
         body(frame, rows[1], app);
-        footer(frame, rows[2], app.lanes.len() > 1, app.contig.is_some());
+        footer(
+            frame,
+            rows[2],
+            app.lanes.len() > 1,
+            app.contig.is_some(),
+            app.notice.as_deref(),
+        );
     }
     if let Some(menu) = &app.open
         && menu.stage == Stage::Choose
     {
         chooser_overlay(frame, area, menu, !app.lanes.is_empty());
+    }
+    if let Some(menu) = &app.fasta {
+        fasta_overlay(frame, area, menu);
     }
     if app.help {
         help_overlay(frame, area);
@@ -450,19 +460,25 @@ fn sequence_line(
     Line::from(spans)
 }
 
-fn footer(frame: &mut Frame, area: Rect, paired: bool, contig: bool) {
-    let text = if contig {
-        " o open   f/r read   e type   n N   x del   m mismatch   tab lane   ? help   q quit "
+fn footer(frame: &mut Frame, area: Rect, paired: bool, contig: bool, notice: Option<&str>) {
+    let keys = if contig {
+        " w fasta   o open   f/r   e type   x del   m next   tab lane   ? help   q quit "
     } else if paired {
-        " o open   left/right base   tab lane   [ ] page   +/- zoom   g/G ends   ? help   q quit "
+        " w fasta   o open   left/right base   tab lane   [ ] page   +/- zoom   ? help   q quit "
     } else {
-        " o open   left/right base   [ ] page   +/- zoom   g/G ends   ? help   q quit "
+        " w fasta   o open   left/right base   [ ] page   +/- zoom   g/G ends   ? help   q quit "
+    };
+    let text = match notice {
+        Some(notice) => format!(" {notice}   {keys}"),
+        None => keys.to_string(),
+    };
+    let style = if notice.is_some() {
+        Style::new().fg(ACCENT)
+    } else {
+        Style::new().fg(DIM)
     };
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            ellipsize(text, area.width as usize),
-            Style::new().fg(DIM),
-        )),
+        Paragraph::new(Span::styled(ellipsize(&text, area.width as usize), style)),
         area,
     );
 }
@@ -470,6 +486,7 @@ fn footer(frame: &mut Frame, area: Rect, paired: bool, contig: bool) {
 fn help_overlay(frame: &mut Frame, area: Rect) {
     let entries = [
         ("o", "open one trace or a pair"),
+        ("w", "write FASTA for the trace or contig"),
         ("left right h l", "move the read or consensus"),
         ("tab", "switch forward / reverse"),
         ("f r", "consensus takes that read"),
@@ -609,6 +626,19 @@ fn percent(part: usize, whole: usize) -> u64 {
     } else {
         (part as f64 * 100.0 / whole as f64).round() as u64
     }
+}
+
+fn ellipsize_end(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let keep = max - 1;
+    let tail: String = text.chars().skip(count - keep).collect();
+    format!("…{tail}")
 }
 
 fn ellipsize(text: &str, max: usize) -> String {
@@ -928,6 +958,80 @@ fn welcome(frame: &mut Frame, area: Rect) {
     );
 }
 
+fn fasta_overlay(frame: &mut Frame, area: Rect, menu: &FastaMenu) {
+    let height = if menu.naming {
+        8
+    } else {
+        (menu.items.len() as u16 + 5).clamp(7, area.height)
+    };
+    let popup = centered(area, 62, height);
+    frame.render_widget(Clear, popup);
+    let mut lines = vec![Line::from("")];
+    if menu.naming {
+        lines.push(Line::from(Span::styled(
+            "  consensus name",
+            Style::new().fg(DIM),
+        )));
+        lines.push(Line::from(""));
+        let room = popup.width.saturating_sub(6) as usize;
+        let shown = ellipsize_end(&menu.name, room.saturating_sub(1));
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(shown, Style::new().fg(ACCENT)),
+            Span::styled("▌", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        ]));
+    } else {
+        for (index, item) in menu.items.iter().enumerate() {
+            let style = if index == menu.choice {
+                Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {}  ", item.label),
+                style,
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    let selected = menu.items.get(menu.choice);
+    let (hint, style) = if let Some(error) = &menu.error {
+        (error.clone(), Style::new().fg(COLOR_T))
+    } else if menu.naming {
+        (
+            "type a name    enter writes    esc back".to_string(),
+            Style::new().fg(DIM),
+        )
+    } else if selected.is_some_and(|item| item.record == crate::tui::fasta::FastaRecord::Consensus)
+    {
+        (
+            "enter names the consensus    esc back".to_string(),
+            Style::new().fg(DIM),
+        )
+    } else {
+        let file_name = selected
+            .map(|item| item.file_name.as_str())
+            .unwrap_or("sequence.fasta");
+        (
+            format!("enter writes {file_name}    esc back"),
+            Style::new().fg(DIM),
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        ellipsize(&hint, popup.width.saturating_sub(4) as usize),
+        style,
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(ACCENT))
+                .title(" fasta "),
+        ),
+        popup,
+    );
+}
+
 fn chooser_overlay(frame: &mut Frame, area: Rect, menu: &OpenMenu, can_close: bool) {
     let choices = ["one trace", "forward / reverse pair"];
     let popup = centered(area, 46, 8);
@@ -1200,6 +1304,31 @@ mod tests {
         assert!(text.contains("AW-1_63F.ab1"), "{text}");
         assert!(text.contains("consensus"), "{text}");
         assert!(text.contains("tab lane"), "{text}");
+        assert!(text.contains("w fasta"), "{text}");
+    }
+
+    #[test]
+    fn fasta_menu_lists_the_consensus_and_both_reads() {
+        let mut forward = fixture();
+        forward.file_name = "sample_63F.ab1".into();
+        forward.bases = Some("AAAA".into());
+        forward.qualities = Some(vec![20; 4]);
+        let mut reverse = fixture();
+        reverse.file_name = "sample_1387R.ab1".into();
+        reverse.bases = Some("TTTT".into());
+        reverse.qualities = Some(vec![40; 4]);
+        let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
+        app.fasta = Some(crate::tui::fasta::FastaMenu::new(
+            &app.lanes,
+            app.contig.as_ref(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("consensus"), "{text}");
+        assert!(text.contains("forward read"), "{text}");
+        assert!(text.contains("rev-comp"), "{text}");
+        assert!(text.contains("enter names the consensus"), "{text}");
     }
 
     #[test]

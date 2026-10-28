@@ -16,7 +16,7 @@ Terminal Sanger chromatogram viewer. A prototype of [SqTr](../SqTr) in the same 
  left/right base   [ ] page   +/- zoom   g/G ends   ? help   q quit
 ```
 
-The trace is a braille plot, kept short so a peak reads as a hill. Two files stack as a forward lane and a reverse lane. The reverse read is aligned as sequenced and as its reverse complement; the better score is the contig, and each disagreement takes the higher quality value. The consensus pane is where that call is edited. FASTA export is not in this prototype. The Mac app stays in SqTr.
+The trace is a braille plot, kept short so a peak reads as a hill. Two files stack as a forward lane and a reverse lane. The reverse read is aligned as sequenced and as its reverse complement; the better score is the contig, and each disagreement takes the higher quality value. The consensus pane is where that call is edited. `w` writes a FASTA file of that result. The Mac app stays in SqTr.
 
 ## Build
 
@@ -44,7 +44,7 @@ kromast sample.ab1 --json                  # machine-readable summary
 
 `o` opens the same menu from a trace that is already on screen. Choose one trace, or a forward and reverse pair, then move through the directory. In a pair, space marks each file and enter opens both. The browser starts in the folder of the files you launched with.
 
-Names ending in `F` and `R` (`63F`, `1387R`, `_1_F`, `_2_R`, `M13F`, `M13R`) are ordered forward on top and reverse below, whichever file you list first. A pair builds a contig immediately. The reverse chromatogram is flipped when the reverse complement aligns better, and the cursor drives both traces. `f` and `r` write that read's base into the consensus; `e` then `a`/`c`/`g`/`t`/`n` types one; `x` deletes; `m` jumps to the next mismatch.
+Names ending in `F` and `R` (`63F`, `1387R`, `_1_F`, `_2_R`, `M13F`, `M13R`) are ordered forward on top and reverse below, whichever file you list first. A pair builds a contig immediately. The reverse chromatogram is flipped when the reverse complement aligns better, and the cursor drives both traces. `f` and `r` write that read's base into the consensus; `e` then `a`/`c`/`g`/`t`/`n` types one; `x` deletes; `m` jumps to the next mismatch. `w` writes a FASTA file in the same folder. A single trace writes that read. A pair asks for a consensus file name, then writes the edited consensus. The same menu can also write the forward or reverse read.
 
 Piped output skips the TUI and prints the text summary. `fixtures/mini.ab1` is a synthetic trace, regenerated with:
 
@@ -55,6 +55,7 @@ cargo test export_fixture -- --ignored
 | Key | Action |
 | --- | --- |
 | `o` | open one trace, or a forward and reverse pair |
+| `w` | write FASTA: the trace, or the consensus for a pair |
 | `left` `right` `h` `l` | previous / next consensus base |
 | `f` `r` | write the forward or reverse base into the consensus |
 | `e` then `a` `c` `g` `t` `n` | type a consensus base |

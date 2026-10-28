@@ -3,8 +3,10 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::contig::{self, Contig};
+use crate::fasta::{self, stem};
 use crate::pair;
 use crate::trace::{Trace, read_path};
+use crate::tui::fasta::{FastaEvent, FastaMenu, FastaRecord};
 use crate::tui::open::{OpenEvent, OpenMenu};
 
 /// Bases on screen at startup. Wide enough for a peak to read as a hill.
@@ -84,6 +86,8 @@ pub struct App {
     pub contig_error: Option<String>,
     /// The next a/c/g/t/n replaces the consensus base under the cursor.
     pub edit: bool,
+    pub fasta: Option<FastaMenu>,
+    pub notice: Option<String>,
 }
 
 impl App {
@@ -98,6 +102,8 @@ impl App {
             contig: None,
             contig_error: None,
             edit: false,
+            fasta: None,
+            notice: None,
         };
         app.assemble();
         app
@@ -145,6 +151,10 @@ impl App {
             self.on_open_key(key);
             return;
         }
+        if self.fasta.is_some() {
+            self.on_fasta_key(key);
+            return;
+        }
         if self.edit {
             match key.code {
                 KeyCode::Esc => {
@@ -165,7 +175,12 @@ impl App {
             }
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('o') => {
+                self.notice = None;
                 self.open = Some(OpenMenu::choose(self.browse_dir.clone()));
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') if !self.lanes.is_empty() => {
+                self.notice = None;
+                self.fasta = Some(FastaMenu::new(&self.lanes, self.contig.as_ref()));
             }
             KeyCode::Left | KeyCode::Char('h') => self.move_by(-1),
             KeyCode::Right | KeyCode::Char('l') => self.move_by(1),
@@ -319,6 +334,103 @@ impl App {
         self.sync_lanes();
     }
 
+    fn on_fasta_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.fasta.as_mut() else {
+            return;
+        };
+        match menu.on_key(key) {
+            FastaEvent::Stay => {}
+            FastaEvent::Quit => self.quit = true,
+            FastaEvent::Close => self.fasta = None,
+            FastaEvent::Write => self.write_fasta(),
+        }
+    }
+
+    fn write_fasta(&mut self) {
+        let Some(menu) = self.fasta.as_ref() else {
+            return;
+        };
+        let Some(item) = menu.items.get(menu.choice).cloned() else {
+            return;
+        };
+        let record = match item.record {
+            FastaRecord::Consensus => self.consensus_record(),
+            FastaRecord::Lane(index) => self.lane_record(index),
+        };
+        let Some((mut header, sequence)) = record else {
+            return;
+        };
+        let file_name = self
+            .fasta
+            .as_ref()
+            .and_then(|menu| menu.written_name.clone())
+            .unwrap_or(item.file_name);
+        if item.record == FastaRecord::Consensus {
+            header = stem(&file_name);
+        }
+        let path = self.browse_dir.join(&file_name);
+        match fasta::write(&path, &header, &sequence) {
+            Ok(()) => {
+                self.notice = Some(format!("wrote {}", path.display()));
+                self.fasta = None;
+            }
+            Err(err) => {
+                if let Some(menu) = &mut self.fasta {
+                    menu.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn consensus_record(&mut self) -> Option<(String, String)> {
+        let sequence = self.contig.as_ref().map(|contig| contig.sequence())?;
+        if sequence.is_empty() || self.lanes.len() < 2 {
+            self.fasta_error("the consensus has no bases");
+            return None;
+        }
+        let reverse_was_rc = self
+            .contig
+            .as_ref()
+            .is_some_and(|contig| contig.reverse_was_rc);
+        let mut header = format!(
+            "{}+{} consensus",
+            stem(&self.lanes[0].trace.file_name),
+            stem(&self.lanes[1].trace.file_name)
+        );
+        if reverse_was_rc {
+            header.push_str(" rev-comp");
+        }
+        Some((header, sequence))
+    }
+
+    fn lane_record(&mut self, index: usize) -> Option<(String, String)> {
+        let sequence = self
+            .lanes
+            .get(index)
+            .and_then(|lane| lane.trace.bases.clone())
+            .unwrap_or_default();
+        if sequence.is_empty() {
+            self.fasta_error("this read has no base calls");
+            return None;
+        }
+        let mut header = stem(&self.lanes[index].trace.file_name);
+        if index == 1
+            && self
+                .contig
+                .as_ref()
+                .is_some_and(|contig| contig.reverse_was_rc)
+        {
+            header.push_str(" reverse complement");
+        }
+        Some((header, sequence))
+    }
+
+    fn fasta_error(&mut self, message: &str) {
+        if let Some(menu) = &mut self.fasta {
+            menu.error = Some(message.to_string());
+        }
+    }
+
     fn on_open_key(&mut self, key: KeyEvent) {
         let Some(menu) = self.open.as_mut() else {
             return;
@@ -361,6 +473,8 @@ impl App {
             .collect();
         self.focus = 0;
         self.help = false;
+        self.notice = None;
+        self.fasta = None;
         self.assemble();
         if let Some(parent) = paths.first().and_then(|path| path.parent())
             && !parent.as_os_str().is_empty()
@@ -637,6 +751,37 @@ mod tests {
         assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
         app.on_key(press(KeyCode::Char('x')));
         assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn w_writes_the_edited_consensus() {
+        let dir = std::env::temp_dir().join(format!("kromast-fasta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut forward = many(4);
+        forward.file_name = "sample_63F.ab1".into();
+        forward.bases = Some("ACGT".into());
+        forward.qualities = Some(vec![40; 4]);
+        let mut reverse = many(4);
+        reverse.file_name = "sample_1387R.ab1".into();
+        reverse.bases = Some("AGTT".into());
+        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
+        app.browse_dir = dir.clone();
+        app.contig.as_mut().unwrap().set_base('N');
+        app.on_key(press(KeyCode::Char('w')));
+        assert_eq!(app.fasta.as_ref().unwrap().items[0].label, "consensus");
+        app.on_key(press(KeyCode::Enter));
+        assert!(app.fasta.as_ref().unwrap().naming);
+        for ch in ['A', 'W', '-', '1'] {
+            app.on_key(press(KeyCode::Char(ch)));
+        }
+        app.on_key(press(KeyCode::Enter));
+        assert!(app.fasta.is_none());
+        let text = std::fs::read_to_string(dir.join("AW-1.fasta")).unwrap();
+        assert!(text.starts_with(">AW-1\n"), "{text}");
+        assert!(text.contains('N'), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

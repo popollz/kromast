@@ -1,4 +1,5 @@
 mod app;
+mod fasta;
 mod open;
 mod ui;
 
