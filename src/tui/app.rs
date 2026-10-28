@@ -1,0 +1,651 @@
+use std::path::PathBuf;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use crate::contig::{self, Contig};
+use crate::pair;
+use crate::trace::{Trace, read_path};
+use crate::tui::open::{OpenEvent, OpenMenu};
+
+/// Bases on screen at startup. Wide enough for a peak to read as a hill.
+const DEFAULT_WINDOW: usize = 16;
+
+pub struct Lane {
+    pub label: String,
+    pub trace: Trace,
+    pub cursor: usize,
+    pub window: usize,
+}
+
+impl Lane {
+    pub fn new(label: impl Into<String>, trace: Trace) -> Self {
+        let bases = trace.base_count();
+        Self {
+            label: label.into(),
+            window: DEFAULT_WINDOW.min(bases.max(1)),
+            cursor: first_trusted(&trace),
+            trace,
+        }
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        let bases = self.trace.base_count();
+        if bases == 0 {
+            return;
+        }
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, bases as isize - 1) as usize;
+    }
+
+    pub fn go_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn go_end(&mut self) {
+        self.cursor = self.trace.base_count().saturating_sub(1);
+    }
+
+    pub fn page(&mut self, direction: isize) {
+        let step = (self.window / 2).max(1) as isize;
+        self.move_by(direction * step);
+    }
+
+    pub fn zoom_in(&mut self) {
+        let min_window = self.trace.base_count().clamp(1, 8);
+        self.window = (self.window * 2 / 3).max(min_window);
+    }
+
+    pub fn zoom_out(&mut self) {
+        let max_window = self.trace.base_count().max(1);
+        let grown = (self.window.saturating_mul(3) / 2).max(self.window.saturating_add(1));
+        self.window = grown.min(max_window);
+    }
+
+    /// `(first base, how many)` that fit in `width` columns, centered on the cursor.
+    pub fn visible_range(&self, width: usize) -> (usize, usize) {
+        let bases = self.trace.base_count();
+        if bases == 0 || width == 0 {
+            return (0, 0);
+        }
+        let shown = self.window.min(width).min(bases).max(1);
+        let start = self.cursor.saturating_sub(shown / 2).min(bases - shown);
+        (start, shown)
+    }
+}
+
+pub struct App {
+    pub lanes: Vec<Lane>,
+    pub focus: usize,
+    pub help: bool,
+    pub quit: bool,
+    pub open: Option<OpenMenu>,
+    pub browse_dir: PathBuf,
+    pub contig: Option<Contig>,
+    pub contig_error: Option<String>,
+    /// The next a/c/g/t/n replaces the consensus base under the cursor.
+    pub edit: bool,
+}
+
+impl App {
+    pub fn from_lanes(lanes: Vec<Lane>) -> Self {
+        let mut app = Self {
+            lanes,
+            focus: 0,
+            help: false,
+            quit: false,
+            open: None,
+            browse_dir: PathBuf::from("."),
+            contig: None,
+            contig_error: None,
+            edit: false,
+        };
+        app.assemble();
+        app
+    }
+
+    /// Viewer when files were given, otherwise the open menu.
+    pub fn starting(lanes: Vec<Lane>, browse_dir: PathBuf) -> Self {
+        let mut app = Self::from_lanes(lanes);
+        app.browse_dir = browse_dir;
+        if app.lanes.is_empty() {
+            app.open = Some(OpenMenu::choose(app.browse_dir.clone()));
+        }
+        app
+    }
+
+    pub fn lane(&self) -> &Lane {
+        &self.lanes[self.focus]
+    }
+
+    pub fn lane_mut(&mut self) -> &mut Lane {
+        &mut self.lanes[self.focus]
+    }
+
+    pub fn next_lane(&mut self, delta: isize) {
+        let count = self.lanes.len() as isize;
+        if count < 2 {
+            return;
+        }
+        self.focus = (self.focus as isize + delta).rem_euclid(count) as usize;
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return;
+        }
+        if self.help {
+            if is_quit(&key) {
+                self.quit = true;
+            } else {
+                self.help = false;
+            }
+            return;
+        }
+        if self.open.is_some() {
+            self.on_open_key(key);
+            return;
+        }
+        if self.edit {
+            match key.code {
+                KeyCode::Esc => {
+                    self.edit = false;
+                    return;
+                }
+                KeyCode::Char(ch) if is_consensus_base(ch) => {
+                    self.type_consensus(ch);
+                    return;
+                }
+                _ => self.edit = false,
+            }
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.quit = true;
+            }
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('o') => {
+                self.open = Some(OpenMenu::choose(self.browse_dir.clone()));
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.move_by(-1),
+            KeyCode::Right | KeyCode::Char('l') => self.move_by(1),
+            KeyCode::Home | KeyCode::Char('g') => self.go_start(),
+            KeyCode::End | KeyCode::Char('G') => self.go_end(),
+            KeyCode::PageUp | KeyCode::Char('[') => self.page(-1),
+            KeyCode::PageDown | KeyCode::Char(']') => self.page(1),
+            KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => self.page(-1),
+            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => self.page(1),
+            KeyCode::Tab => self.next_lane(1),
+            KeyCode::BackTab => self.next_lane(-1),
+            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom(true),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.zoom(false),
+            KeyCode::Char('f') if self.contig.is_some() => self.adopt_forward(),
+            KeyCode::Char('r') if self.contig.is_some() => self.adopt_reverse(),
+            KeyCode::Char('n') | KeyCode::Char('N') if self.contig.is_some() => {
+                self.set_consensus('N');
+            }
+            KeyCode::Char('e') if self.contig.is_some() => self.edit = true,
+            KeyCode::Char('m') if self.contig.is_some() => self.jump_disagreement(1),
+            KeyCode::Char('M') if self.contig.is_some() => self.jump_disagreement(-1),
+            KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete | KeyCode::Backspace
+                if self.contig.is_some() =>
+            {
+                self.delete_consensus();
+            }
+            _ => {}
+        }
+    }
+
+    fn assemble(&mut self) {
+        self.contig = None;
+        self.contig_error = None;
+        self.edit = false;
+        if self.lanes.len() != 2 {
+            return;
+        }
+        match contig::build(&self.lanes[0].trace, &self.lanes[1].trace) {
+            Ok(built) => {
+                if let Some(trace) = built.oriented_reverse {
+                    self.lanes[1].trace = trace;
+                }
+                self.contig = Some(built.contig);
+                self.sync_lanes();
+            }
+            Err(err) => self.contig_error = Some(err),
+        }
+    }
+
+    fn sync_lanes(&mut self) {
+        let Some((forward, reverse)) = self.consensus_indexes() else {
+            return;
+        };
+        if let Some(index) = forward
+            && let Some(lane) = self.lanes.get_mut(0)
+        {
+            place(lane, index);
+        }
+        if let Some(index) = reverse
+            && let Some(lane) = self.lanes.get_mut(1)
+        {
+            place(lane, index);
+        }
+    }
+
+    fn consensus_indexes(&self) -> Option<(Option<usize>, Option<usize>)> {
+        let contig = self.contig.as_ref()?;
+        let column = contig.cells.get(contig.cursor)?.column;
+        Some((
+            contig.forward_base_by_column.get(column).copied().flatten(),
+            contig.reverse_base_by_column.get(column).copied().flatten(),
+        ))
+    }
+
+    fn zoom(&mut self, zoom_in: bool) {
+        if self.contig.is_some() {
+            for lane in &mut self.lanes {
+                if zoom_in {
+                    lane.zoom_in();
+                } else {
+                    lane.zoom_out();
+                }
+            }
+            return;
+        }
+        if self.lanes.is_empty() {
+            return;
+        }
+        if zoom_in {
+            self.lane_mut().zoom_in();
+        } else {
+            self.lane_mut().zoom_out();
+        }
+    }
+
+    fn adopt_forward(&mut self) {
+        self.adopt_side(false);
+    }
+
+    fn adopt_reverse(&mut self) {
+        self.adopt_side(true);
+    }
+
+    fn adopt_side(&mut self, reverse: bool) {
+        let base = self.side_base(reverse);
+        if let Some(base) = base
+            && let Some(contig) = &mut self.contig
+        {
+            contig.set_base(base);
+        }
+    }
+
+    fn side_base(&self, reverse: bool) -> Option<char> {
+        let contig = self.contig.as_ref()?;
+        let column = contig.cells.get(contig.cursor)?.column;
+        let by_column = if reverse {
+            &contig.reverse_base_by_column
+        } else {
+            &contig.forward_base_by_column
+        };
+        let index = by_column.get(column).copied().flatten()?;
+        self.lanes.get(usize::from(reverse))?.trace.base_at(index)
+    }
+
+    fn set_consensus(&mut self, base: char) {
+        if let Some(contig) = &mut self.contig {
+            contig.set_base(base);
+        }
+    }
+
+    fn type_consensus(&mut self, base: char) {
+        if let Some(contig) = &mut self.contig {
+            contig.set_base(base);
+            contig.move_cursor(1);
+        }
+        self.edit = false;
+        self.sync_lanes();
+    }
+
+    fn delete_consensus(&mut self) {
+        if let Some(contig) = &mut self.contig {
+            contig.delete_base();
+        }
+        self.sync_lanes();
+    }
+
+    fn jump_disagreement(&mut self, direction: isize) {
+        if let Some(contig) = &mut self.contig {
+            contig.jump_disagreement(direction);
+        }
+        self.sync_lanes();
+    }
+
+    fn on_open_key(&mut self, key: KeyEvent) {
+        let Some(menu) = self.open.as_mut() else {
+            return;
+        };
+        let event = menu.on_key(key);
+        match event {
+            OpenEvent::Stay => {}
+            OpenEvent::Quit => self.quit = true,
+            OpenEvent::Close => {
+                if self.lanes.is_empty() {
+                    return;
+                }
+                if let Some(menu) = self.open.take() {
+                    self.browse_dir = menu.dir;
+                }
+            }
+            OpenEvent::Open(paths) => self.load_paths(paths),
+        }
+    }
+
+    fn load_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut traces = Vec::with_capacity(paths.len());
+        for path in &paths {
+            match read_path(path) {
+                Ok(trace) => traces.push(trace),
+                Err(err) => {
+                    if let Some(menu) = &mut self.open {
+                        menu.error = Some(err.to_string());
+                    }
+                    return;
+                }
+            }
+        }
+        if traces.is_empty() {
+            return;
+        }
+        self.lanes = pair::arrange(traces)
+            .into_iter()
+            .map(|(label, trace)| Lane::new(label, trace))
+            .collect();
+        self.focus = 0;
+        self.help = false;
+        self.assemble();
+        if let Some(parent) = paths.first().and_then(|path| path.parent())
+            && !parent.as_os_str().is_empty()
+        {
+            self.browse_dir = parent.to_path_buf();
+        }
+        self.open = None;
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        if self.contig.is_some() {
+            if let Some(contig) = &mut self.contig {
+                contig.move_cursor(delta);
+            }
+            self.sync_lanes();
+            return;
+        }
+        if self.lanes.is_empty() {
+            return;
+        }
+        self.lane_mut().move_by(delta);
+    }
+
+    pub fn go_start(&mut self) {
+        if self.contig.is_some() {
+            if let Some(contig) = &mut self.contig {
+                contig.go_start();
+            }
+            self.sync_lanes();
+            return;
+        }
+        if self.lanes.is_empty() {
+            return;
+        }
+        self.lane_mut().go_start();
+    }
+
+    pub fn go_end(&mut self) {
+        if self.contig.is_some() {
+            if let Some(contig) = &mut self.contig {
+                contig.go_end();
+            }
+            self.sync_lanes();
+            return;
+        }
+        if self.lanes.is_empty() {
+            return;
+        }
+        self.lane_mut().go_end();
+    }
+
+    pub fn page(&mut self, direction: isize) {
+        if self.contig.is_some() {
+            let step = self
+                .lanes
+                .get(self.focus)
+                .map(|lane| (lane.window / 2).max(1) as isize)
+                .unwrap_or(8);
+            self.move_by(direction * step);
+            return;
+        }
+        if self.lanes.is_empty() {
+            return;
+        }
+        self.lane_mut().page(direction);
+    }
+}
+
+fn place(lane: &mut Lane, index: usize) {
+    let bases = lane.trace.base_count();
+    if bases == 0 {
+        return;
+    }
+    lane.cursor = index.min(bases - 1);
+}
+
+fn is_consensus_base(base: char) -> bool {
+    matches!(base.to_ascii_uppercase(), 'A' | 'C' | 'G' | 'T' | 'N')
+}
+
+/// First A/C/G/T at Q20 or better. Real traces often start with a run of N.
+fn first_trusted(trace: &Trace) -> usize {
+    let Some(bases) = trace.bases.as_deref() else {
+        return 0;
+    };
+    let qualities = trace.qualities.as_deref();
+    for (index, base) in bases.chars().enumerate() {
+        if !matches!(base, 'A' | 'C' | 'G' | 'T') {
+            continue;
+        }
+        let quality = qualities
+            .and_then(|values| values.get(index))
+            .copied()
+            .unwrap_or(0);
+        if quality >= 20 {
+            return index;
+        }
+    }
+    0
+}
+
+fn is_quit(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('q') => true,
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, Lane};
+    use crate::trace::Trace;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
+
+    fn many(bases: usize) -> Trace {
+        Trace {
+            file_name: "many.ab1".into(),
+            samples_a: vec![1; 8],
+            samples_c: vec![1; 8],
+            samples_g: vec![1; 8],
+            samples_t: vec![1; 8],
+            bases: Some("A".repeat(bases)),
+            bases_tag: None,
+            peak_locations: None,
+            peaks_tag: None,
+            qualities: Some(vec![30; bases]),
+            quality_tag: None,
+            channel_order: None,
+            channel_order_raw: None,
+            data_tag_numbers: vec![],
+        }
+    }
+
+    #[test]
+    fn opens_past_the_leading_n_calls() {
+        let mut qualities = vec![4u8; 16];
+        qualities[12] = 22;
+        let trace = Trace {
+            file_name: "real.ab1".into(),
+            samples_a: vec![1; 8],
+            samples_c: vec![1; 8],
+            samples_g: vec![1; 8],
+            samples_t: vec![1; 8],
+            bases: Some("NNNNNNNNNNNNTNNN".into()),
+            bases_tag: None,
+            peak_locations: None,
+            peaks_tag: None,
+            qualities: Some(qualities),
+            quality_tag: None,
+            channel_order: None,
+            channel_order_raw: None,
+            data_tag_numbers: vec![],
+        };
+        assert_eq!(
+            App::from_lanes(vec![Lane::new("trace", trace)])
+                .lane()
+                .cursor,
+            12
+        );
+    }
+
+    #[test]
+    fn movement_stays_inside_the_sequence() {
+        let mut app = App::from_lanes(vec![Lane::new("trace", many(100))]);
+        assert_eq!(app.lane().window, 16);
+        app.move_by(-1);
+        assert_eq!(app.lane().cursor, 0);
+        app.move_by(1);
+        assert_eq!(app.lane().cursor, 1);
+        app.go_end();
+        assert_eq!(app.lane().cursor, 99);
+        app.move_by(5);
+        assert_eq!(app.lane().cursor, 99);
+        let (start, shown) = app.lane().visible_range(80);
+        assert_eq!(shown, 16);
+        assert_eq!(start, 84);
+        assert!(start + shown > app.lane().cursor);
+    }
+
+    #[test]
+    fn zoom_changes_the_window_and_stops_at_the_ends() {
+        let mut app = App::from_lanes(vec![Lane::new("trace", many(100))]);
+        app.lane_mut().zoom_in();
+        assert_eq!(app.lane().window, 10);
+        app.lane_mut().zoom_out();
+        app.lane_mut().zoom_out();
+        assert_eq!(app.lane().window, 22);
+        app.lane_mut().zoom_in();
+        while app.lane().window > 8 {
+            app.lane_mut().zoom_in();
+        }
+        assert_eq!(app.lane().window, 8);
+        app.lane_mut().zoom_in();
+        assert_eq!(app.lane().window, 8);
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn o_opens_the_menu_and_escape_returns() {
+        let mut app = App::from_lanes(vec![Lane::new("trace", many(8))]);
+        app.browse_dir = PathBuf::from("/tmp");
+        app.on_key(press(KeyCode::Char('o')));
+        assert_eq!(
+            app.open.as_ref().map(|menu| menu.stage),
+            Some(crate::tui::open::Stage::Choose)
+        );
+        app.on_key(press(KeyCode::Esc));
+        assert!(app.open.is_none());
+        assert_eq!(app.browse_dir, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn empty_start_keeps_the_menu_open() {
+        let mut app = App::starting(vec![], PathBuf::from("."));
+        assert!(app.open.is_some());
+        app.on_key(press(KeyCode::Esc));
+        assert!(app.open.is_some());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn opening_a_named_pair_puts_forward_on_top() {
+        let dir = std::env::temp_dir().join(format!("kromast-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes =
+            std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/mini.ab1"))
+                .unwrap();
+        let reverse = dir.join("sample_1387R.ab1");
+        let forward = dir.join("sample_63F.ab1");
+        std::fs::write(&reverse, &bytes).unwrap();
+        std::fs::write(&forward, &bytes).unwrap();
+        let mut app = App::from_lanes(vec![]);
+        app.open = Some(crate::tui::open::OpenMenu::choose(dir.clone()));
+        app.load_paths(vec![reverse, forward]);
+        assert!(app.open.is_none());
+        assert_eq!(app.lanes[0].label, "F");
+        assert_eq!(app.lanes[0].trace.file_name, "sample_63F.ab1");
+        assert_eq!(app.lanes[1].label, "R");
+        assert_eq!(app.lanes[1].trace.file_name, "sample_1387R.ab1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consensus_edits_follow_both_chromatograms() {
+        let mut forward = many(4);
+        forward.file_name = "sample_63F.ab1".into();
+        forward.bases = Some("ACGT".into());
+        forward.qualities = Some(vec![40, 40, 40, 40]);
+        let mut reverse = many(4);
+        reverse.file_name = "sample_1387R.ab1".into();
+        reverse.bases = Some("AGTT".into());
+        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
+        let contig = app.contig.as_ref().unwrap();
+        assert_eq!(contig.sequence(), "ACGT");
+        assert_eq!(app.lanes[0].cursor, contig.cursor);
+        app.on_key(press(KeyCode::Char('m')));
+        let cursor = app.contig.as_ref().unwrap().cursor;
+        assert!(cursor > 0);
+        assert_eq!(app.lanes[0].cursor, cursor);
+        assert_eq!(app.lanes[1].cursor, cursor);
+        app.on_key(press(KeyCode::Char('r')));
+        assert_eq!(app.contig.as_ref().unwrap().current_base(), Some('G'));
+        app.on_key(press(KeyCode::Char('e')));
+        assert!(app.edit);
+        app.on_key(press(KeyCode::Char('t')));
+        assert!(!app.edit);
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        app.on_key(press(KeyCode::Char('x')));
+        assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_bad_file_stays_on_the_menu() {
+        let mut app = App::from_lanes(vec![]);
+        let missing = PathBuf::from("missing-trace.ab1");
+        app.open = Some(crate::tui::open::OpenMenu::choose(PathBuf::from(".")));
+        app.load_paths(vec![missing]);
+        assert!(app.lanes.is_empty());
+        assert!(app.open.as_ref().unwrap().error.is_some());
+    }
+}
