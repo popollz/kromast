@@ -1183,7 +1183,7 @@ fn browser_row(menu: &OpenMenu, item: &DirItem, selected: bool, width: usize) ->
     let prefix = if marked { "* " } else { "  " };
     let label = match item.kind {
         ItemKind::Parent => "..".to_string(),
-        ItemKind::Dir => format!("{}/", item.name),
+        ItemKind::Dir => format!("{}{}", item.name, std::path::MAIN_SEPARATOR),
         ItemKind::File => item.name.clone(),
     };
     let mut style = if selected {
@@ -1212,16 +1212,23 @@ fn visible_start(len: usize, cursor: usize, rows: usize) -> usize {
 }
 
 fn display_dir(path: &std::path::Path) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        let home = std::path::PathBuf::from(home);
-        if let Ok(rest) = path.strip_prefix(&home) {
-            if rest.as_os_str().is_empty() {
-                return "~".to_string();
-            }
-            return format!("~/{}", rest.display());
-        }
+    let Some(home) = home_dir() else {
+        return path.display().to_string();
+    };
+    let Ok(rest) = path.strip_prefix(&home) else {
+        return path.display().to_string();
+    };
+    if rest.as_os_str().is_empty() {
+        return "~".to_string();
     }
-    path.display().to_string()
+    format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 #[cfg(test)]

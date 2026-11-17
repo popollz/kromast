@@ -169,10 +169,8 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.quit = true;
-            }
+            KeyCode::Esc => self.quit = true,
+            code if is_quit(&KeyEvent::new(code, key.modifiers)) => self.quit = true,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('o') => {
                 self.notice = None;
@@ -578,8 +576,13 @@ fn first_trusted(trace: &Trace) -> usize {
 
 fn is_quit(key: &KeyEvent) -> bool {
     match key.code {
-        KeyCode::Char('q') => true,
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+        KeyCode::Char('q') | KeyCode::Char('Q') => true,
+        KeyCode::Char('c') | KeyCode::Char('C')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            true
+        }
+        KeyCode::Char('\u{3}') => true,
         _ => false,
     }
 }

@@ -217,6 +217,9 @@ impl OpenMenu {
 
 pub fn list_dir(dir: &Path) -> Result<Vec<DirItem>, String> {
     let mut items = parent_item(dir).into_iter().collect::<Vec<_>>();
+    if items.is_empty() {
+        items.extend(drive_items(dir));
+    }
     let read =
         std::fs::read_dir(dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
     let mut dirs = Vec::new();
@@ -272,10 +275,60 @@ fn is_trace(name: &str) -> bool {
     lower.ends_with(".ab1") || lower.ends_with(".abi")
 }
 
+/// At `C:\` there is no parent directory. Offer the other letters so the menu
+/// can leave that drive. Unix roots stay as they are.
+fn drive_items(dir: &Path) -> Vec<DirItem> {
+    #[cfg(windows)]
+    {
+        if !is_drive_root(dir) {
+            return Vec::new();
+        }
+        let mask = unsafe { GetLogicalDrives() };
+        let mut drives = Vec::new();
+        for index in 0..26 {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let letter = char::from(b'A' + index);
+            drives.push(DirItem {
+                name: format!("{letter}:"),
+                path: PathBuf::from(format!("{letter}:\\")),
+                kind: ItemKind::Dir,
+            });
+        }
+        return drives;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn is_drive_root(dir: &Path) -> bool {
+    use std::path::Component;
+    let mut components = dir.components();
+    matches!(components.next(), Some(Component::Prefix(_)))
+        && matches!(components.next(), Some(Component::RootDir))
+        && components.next().is_none()
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLogicalDrives() -> u32;
+}
+
 fn is_quit(key: &KeyEvent) -> bool {
     match key.code {
-        KeyCode::Char('q') => true,
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+        KeyCode::Char('q') | KeyCode::Char('Q') => true,
+        KeyCode::Char('c') | KeyCode::Char('C')
+            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            true
+        }
+        KeyCode::Char('\u{3}') => true,
         _ => false,
     }
 }

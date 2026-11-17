@@ -53,6 +53,14 @@ pub fn fasta_file_name(name: &str) -> Result<String, String> {
     if trimmed.contains(['/', '\\', '\0']) {
         return Err("the name stays in this folder".to_string());
     }
+    if trimmed
+        .chars()
+        .any(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        || trimmed.ends_with(' ')
+        || trimmed.ends_with('.')
+    {
+        return Err("that name is not valid on Windows".to_string());
+    }
     let stem = trimmed
         .strip_suffix(".fasta")
         .or_else(|| trimmed.strip_suffix(".FASTA"))
@@ -61,7 +69,39 @@ pub fn fasta_file_name(name: &str) -> Result<String, String> {
     if stem.is_empty() || stem == "." || stem == ".." {
         return Err("type a name".to_string());
     }
+    if is_windows_device(stem) {
+        return Err("that name is not valid on Windows".to_string());
+    }
     Ok(format!("{stem}.fasta"))
+}
+
+fn is_windows_device(stem: &str) -> bool {
+    let base = stem.split(['.', ':']).next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn write(path: &Path, header: &str, sequence: &str) -> Result<(), String> {
@@ -89,6 +129,9 @@ mod tests {
         assert_eq!(fasta_file_name("AW-1.fasta").unwrap(), "AW-1.fasta");
         assert!(fasta_file_name(" ").is_err());
         assert!(fasta_file_name("../secret").is_err());
+        assert!(fasta_file_name("CON").is_err());
+        assert!(fasta_file_name("read:1").is_err());
+        assert!(fasta_file_name("read.").is_err());
     }
 
     #[test]

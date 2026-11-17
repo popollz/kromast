@@ -20,11 +20,15 @@ The trace is a braille plot, kept short so a peak reads as a hill. Two files sta
 
 ## Build
 
+The same build runs on Linux, macOS, and Windows. Rust 1.88 or newer is enough.
+
 ```sh
-cd ~/Documents/Purwarupa/kromast
 cargo build --release
-./target/release/kromast --help
 ```
+
+Linux and macOS: `./target/release/kromast --help`
+
+Windows: `target\release\kromast.exe --help`
 
 Link it next to kembar if you want it on `PATH`:
 

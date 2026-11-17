@@ -99,7 +99,11 @@ fn directory_of(path: &Path) -> PathBuf {
 fn path_of(paths: &[PathBuf], file_name: &str) -> String {
     paths
         .iter()
-        .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(file_name))
+        .find(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy() == file_name)
+                .unwrap_or(false)
+        })
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| file_name.to_string())
 }
