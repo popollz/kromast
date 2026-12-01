@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::contig::{self, Contig};
+use crate::contig::{self, ConsensusCell, Contig};
 use crate::fasta::{self, stem};
 use crate::pair;
 use crate::trace::{Trace, read_path};
@@ -88,6 +88,12 @@ pub struct App {
     pub edit: bool,
     pub fasta: Option<FastaMenu>,
     pub notice: Option<String>,
+    undo: Vec<ConsensusStep>,
+}
+
+struct ConsensusStep {
+    cells: Vec<ConsensusCell>,
+    cursor: usize,
 }
 
 impl App {
@@ -104,6 +110,7 @@ impl App {
             edit: false,
             fasta: None,
             notice: None,
+            undo: Vec::new(),
         };
         app.assemble();
         app
@@ -205,6 +212,14 @@ impl App {
             {
                 self.delete_consensus();
             }
+            KeyCode::Char('u') | KeyCode::Char('U') if self.contig.is_some() => {
+                self.undo_consensus();
+            }
+            KeyCode::Char('z')
+                if self.contig.is_some() && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.undo_consensus();
+            }
             _ => {}
         }
     }
@@ -213,6 +228,7 @@ impl App {
         self.contig = None;
         self.contig_error = None;
         self.edit = false;
+        self.undo.clear();
         if self.lanes.len() != 2 {
             return;
         }
@@ -283,12 +299,10 @@ impl App {
     }
 
     fn adopt_side(&mut self, reverse: bool) {
-        let base = self.side_base(reverse);
-        if let Some(base) = base
-            && let Some(contig) = &mut self.contig
-        {
-            contig.set_base(base);
-        }
+        let Some(base) = self.side_base(reverse) else {
+            return;
+        };
+        self.edit_consensus(|contig| contig.set_base(base));
     }
 
     fn side_base(&self, reverse: bool) -> Option<char> {
@@ -304,24 +318,55 @@ impl App {
     }
 
     fn set_consensus(&mut self, base: char) {
-        if let Some(contig) = &mut self.contig {
-            contig.set_base(base);
-        }
+        self.edit_consensus(|contig| contig.set_base(base));
     }
 
     fn type_consensus(&mut self, base: char) {
-        if let Some(contig) = &mut self.contig {
+        self.edit_consensus(|contig| {
             contig.set_base(base);
             contig.move_cursor(1);
-        }
+        });
         self.edit = false;
         self.sync_lanes();
     }
 
     fn delete_consensus(&mut self) {
-        if let Some(contig) = &mut self.contig {
-            contig.delete_base();
+        self.edit_consensus(|contig| contig.delete_base());
+        self.sync_lanes();
+    }
+
+    fn edit_consensus(&mut self, edit: impl FnOnce(&mut Contig)) {
+        let Some(before) = self.contig.as_ref().map(|contig| ConsensusStep {
+            cells: contig.cells.clone(),
+            cursor: contig.cursor,
+        }) else {
+            return;
+        };
+        let Some(contig) = &mut self.contig else {
+            return;
+        };
+        edit(contig);
+        if contig.cells == before.cells && contig.cursor == before.cursor {
+            return;
         }
+        self.undo.push(before);
+        const LIMIT: usize = 64;
+        if self.undo.len() > LIMIT {
+            self.undo.drain(0..self.undo.len() - LIMIT);
+        }
+    }
+
+    fn undo_consensus(&mut self) {
+        let Some(previous) = self.undo.pop() else {
+            return;
+        };
+        let Some(contig) = &mut self.contig else {
+            return;
+        };
+        contig.cells = previous.cells;
+        let last = contig.len().saturating_sub(1);
+        contig.cursor = previous.cursor.min(last);
+        self.edit = false;
         self.sync_lanes();
     }
 
@@ -754,6 +799,42 @@ mod tests {
         assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
         app.on_key(press(KeyCode::Char('x')));
         assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn undo_restores_a_typed_base_and_a_deletion() {
+        let mut forward = many(4);
+        forward.file_name = "sample_63F.ab1".into();
+        forward.bases = Some("ACGT".into());
+        forward.qualities = Some(vec![40, 40, 40, 40]);
+        let mut reverse = many(4);
+        reverse.file_name = "sample_1387R.ab1".into();
+        reverse.bases = Some("AGTT".into());
+        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
+        app.on_key(press(KeyCode::Char('m')));
+        app.on_key(press(KeyCode::Char('r')));
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "AGGT");
+        app.on_key(press(KeyCode::Char('e')));
+        app.on_key(press(KeyCode::Char('t')));
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        app.on_key(press(KeyCode::Char('x')));
+        assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+        app.on_key(press(KeyCode::Char('u')));
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        app.on_key(press(KeyCode::Char('u')));
+        let contig = app.contig.as_ref().unwrap();
+        assert_eq!(contig.sequence(), "AGGT");
+        assert_eq!(contig.cursor, 1);
+        assert_eq!(app.lanes[0].cursor, 1);
+        app.on_key(press(KeyCode::Char('u')));
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
+        app.on_key(press(KeyCode::Right));
+        let cursor = app.contig.as_ref().unwrap().cursor;
+        app.on_key(press(KeyCode::Char('u')));
+        assert_eq!(app.contig.as_ref().unwrap().cursor, cursor);
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
     }
 
     #[test]

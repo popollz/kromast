@@ -462,7 +462,7 @@ fn sequence_line(
 
 fn footer(frame: &mut Frame, area: Rect, paired: bool, contig: bool, notice: Option<&str>) {
     let keys = if contig {
-        " w fasta   o open   f/r   e type   x del   m next   tab lane   ? help   q quit "
+        " w fasta   o open   f/r   e type   x del   u undo   m next   tab lane   ? help   q quit "
     } else if paired {
         " w fasta   o open   left/right base   tab lane   [ ] page   +/- zoom   ? help   q quit "
     } else {
@@ -493,6 +493,7 @@ fn help_overlay(frame: &mut Frame, area: Rect) {
         ("e then acgtn", "type the consensus base"),
         ("n", "set the consensus base to N"),
         ("x bksp del", "delete the consensus base"),
+        ("u ctrl-z", "undo the last consensus edit"),
         ("m M", "next or previous mismatch"),
         ("home end g G", "first / last base"),
         ("pgup pgdn [ ]", "page by half the window"),

@@ -48,7 +48,7 @@ kromast sample.ab1 --json                  # machine-readable summary
 
 `o` opens the same menu from a trace that is already on screen. Choose one trace, or a forward and reverse pair, then move through the directory. In a pair, space marks each file and enter opens both. The browser starts in the folder of the files you launched with.
 
-Names ending in `F` and `R` (`63F`, `1387R`, `_1_F`, `_2_R`, `M13F`, `M13R`) are ordered forward on top and reverse below, whichever file you list first. A pair builds a contig immediately. The reverse chromatogram is flipped when the reverse complement aligns better, and the cursor drives both traces. `f` and `r` write that read's base into the consensus; `e` then `a`/`c`/`g`/`t`/`n` types one; `x` deletes; `m` jumps to the next mismatch. `w` writes a FASTA file in the same folder. A single trace writes that read. A pair asks for a consensus file name, then writes the edited consensus. The same menu can also write the forward or reverse read.
+Names ending in `F` and `R` (`63F`, `1387R`, `_1_F`, `_2_R`, `M13F`, `M13R`) are ordered forward on top and reverse below, whichever file you list first. A pair builds a contig immediately. The reverse chromatogram is flipped when the reverse complement aligns better, and the cursor drives both traces. `f` and `r` write that read's base into the consensus; `e` then `a`/`c`/`g`/`t`/`n` types one; `x` deletes; `u` restores the previous consensus edit; `m` jumps to the next mismatch. `w` writes a FASTA file in the same folder. A single trace writes that read. A pair asks for a consensus file name, then writes the edited consensus. The same menu can also write the forward or reverse read.
 
 Piped output skips the TUI and prints the text summary. `fixtures/mini.ab1` is a synthetic trace, regenerated with:
 
@@ -65,6 +65,7 @@ cargo test export_fixture -- --ignored
 | `e` then `a` `c` `g` `t` `n` | type a consensus base |
 | `n` | set the consensus base to N |
 | `x` `delete` | delete the consensus base |
+| `u` `ctrl-z` | undo the last consensus edit |
 | `m` `M` | next / previous mismatch |
 | `tab` | switch between the two lanes |
 | `home` `end` `g` `G` | first / last base |
