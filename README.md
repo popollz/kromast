@@ -1,6 +1,6 @@
 # kromast
 
-Terminal Sanger chromatogram viewer. A prototype of [SqTr](../SqTr) in the same shape as [kembar](../kembar): a Rust library, a `clap` command, and a `ratatui` screen when stdout is a terminal.
+Terminal Sanger chromatogram viewer based on Rust 
 
 ```
  kromast  mini.ab1                                         12/48  C  Q40   Q20 92%  Q30 75%
