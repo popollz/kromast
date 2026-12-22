@@ -233,7 +233,13 @@ impl App {
             return;
         }
         match contig::build(&self.lanes[0].trace, &self.lanes[1].trace) {
-            Ok(built) => {
+            Ok(mut built) => {
+                if !pair::roles_certain(
+                    &self.lanes[0].trace.file_name,
+                    &self.lanes[1].trace.file_name,
+                ) {
+                    contig::flag_uncertain_roles(&mut built.contig);
+                }
                 if let Some(trace) = built.oriented_reverse {
                     self.lanes[1].trace = trace;
                 }
@@ -773,21 +779,14 @@ mod tests {
 
     #[test]
     fn consensus_edits_follow_both_chromatograms() {
-        let mut forward = many(4);
-        forward.file_name = "sample_63F.ab1".into();
-        forward.bases = Some("ACGT".into());
-        forward.qualities = Some(vec![40, 40, 40, 40]);
-        let mut reverse = many(4);
-        reverse.file_name = "sample_1387R.ab1".into();
-        reverse.bases = Some("AGTT".into());
-        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let (forward, reverse, expected) = mismatch_pair();
         let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
         let contig = app.contig.as_ref().unwrap();
-        assert_eq!(contig.sequence(), "ACGT");
+        assert_eq!(contig.sequence(), expected);
         assert_eq!(app.lanes[0].cursor, contig.cursor);
         app.on_key(press(KeyCode::Char('m')));
         let cursor = app.contig.as_ref().unwrap().cursor;
-        assert!(cursor > 0);
+        assert_eq!(cursor, 20);
         assert_eq!(app.lanes[0].cursor, cursor);
         assert_eq!(app.lanes[1].cursor, cursor);
         app.on_key(press(KeyCode::Char('r')));
@@ -796,45 +795,73 @@ mod tests {
         assert!(app.edit);
         app.on_key(press(KeyCode::Char('t')));
         assert!(!app.edit);
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        assert_eq!(
+            app.contig.as_ref().unwrap().sequence().as_bytes()[20],
+            b'T'
+        );
         app.on_key(press(KeyCode::Char('x')));
-        assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+        assert_eq!(app.contig.as_ref().unwrap().len(), 47);
     }
 
     #[test]
     fn undo_restores_a_typed_base_and_a_deletion() {
-        let mut forward = many(4);
-        forward.file_name = "sample_63F.ab1".into();
-        forward.bases = Some("ACGT".into());
-        forward.qualities = Some(vec![40, 40, 40, 40]);
-        let mut reverse = many(4);
-        reverse.file_name = "sample_1387R.ab1".into();
-        reverse.bases = Some("AGTT".into());
-        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let (forward, reverse, expected) = mismatch_pair();
         let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), expected);
         app.on_key(press(KeyCode::Char('m')));
         app.on_key(press(KeyCode::Char('r')));
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "AGGT");
+        assert_eq!(
+            app.contig.as_ref().unwrap().sequence().as_bytes()[20],
+            b'G'
+        );
         app.on_key(press(KeyCode::Char('e')));
         app.on_key(press(KeyCode::Char('t')));
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        assert_eq!(
+            app.contig.as_ref().unwrap().sequence().as_bytes()[20],
+            b'T'
+        );
         app.on_key(press(KeyCode::Char('x')));
-        assert_eq!(app.contig.as_ref().unwrap().len(), 3);
+        assert_eq!(app.contig.as_ref().unwrap().len(), 47);
         app.on_key(press(KeyCode::Char('u')));
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ATGT");
+        assert_eq!(
+            app.contig.as_ref().unwrap().sequence().as_bytes()[20],
+            b'T'
+        );
         app.on_key(press(KeyCode::Char('u')));
         let contig = app.contig.as_ref().unwrap();
-        assert_eq!(contig.sequence(), "AGGT");
-        assert_eq!(contig.cursor, 1);
-        assert_eq!(app.lanes[0].cursor, 1);
+        assert_eq!(contig.sequence().as_bytes()[20], b'G');
+        assert_eq!(contig.cursor, 20);
+        assert_eq!(app.lanes[0].cursor, 20);
         app.on_key(press(KeyCode::Char('u')));
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), expected);
         app.on_key(press(KeyCode::Right));
         let cursor = app.contig.as_ref().unwrap().cursor;
         app.on_key(press(KeyCode::Char('u')));
         assert_eq!(app.contig.as_ref().unwrap().cursor, cursor);
-        assert_eq!(app.contig.as_ref().unwrap().sequence(), "ACGT");
+        assert_eq!(app.contig.as_ref().unwrap().sequence(), expected);
+    }
+
+    fn mismatch_pair() -> (Trace, Trace, String) {
+        const PATTERN: &[u8] = b"AAGTCGCTAGCATTCGGACT";
+        let expected: String = (0..48)
+            .map(|index| PATTERN[index % PATTERN.len()] as char)
+            .collect();
+        let mut reverse_bases = expected.clone();
+        reverse_bases.replace_range(20..21, "G");
+        if reverse_bases.as_bytes()[20] == expected.as_bytes()[20] {
+            reverse_bases.replace_range(20..21, "A");
+        }
+        let mut forward = many(48);
+        forward.file_name = "sample_63F.ab1".into();
+        forward.bases = Some(expected.clone());
+        forward.qualities = Some(vec![40; 48]);
+        let mut reverse = many(48);
+        reverse.file_name = "sample_1387R.ab1".into();
+        reverse.bases = Some(reverse_bases);
+        let mut reverse_q = vec![40; 48];
+        reverse_q[20] = 10;
+        reverse.qualities = Some(reverse_q);
+        (forward, reverse, expected)
     }
 
     #[test]
@@ -842,14 +869,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kromast-fasta-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut forward = many(4);
-        forward.file_name = "sample_63F.ab1".into();
-        forward.bases = Some("ACGT".into());
-        forward.qualities = Some(vec![40; 4]);
-        let mut reverse = many(4);
-        reverse.file_name = "sample_1387R.ab1".into();
-        reverse.bases = Some("AGTT".into());
-        reverse.qualities = Some(vec![40, 10, 40, 10]);
+        let (forward, reverse, _) = mismatch_pair();
         let mut app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
         app.browse_dir = dir.clone();
         app.contig.as_mut().unwrap().set_base('N');

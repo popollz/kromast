@@ -45,7 +45,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             rows[2],
             app.lanes.len() > 1,
             app.contig.is_some(),
-            app.notice.as_deref(),
+            app.notice.as_deref().or(app.contig_error.as_deref()),
         );
     }
     if let Some(menu) = &app.open
@@ -826,8 +826,13 @@ fn consensus_title(contig: &Contig) -> String {
     } else {
         ""
     };
+    let review = if contig.qc.review_required {
+        " · review required"
+    } else {
+        ""
+    };
     format!(
-        " consensus · {} bp · {} mismatches{orient} ",
+        " consensus · {} bp · {} mismatches{orient}{review} ",
         contig.len(),
         contig.disagreements
     )
@@ -868,6 +873,15 @@ fn consensus_status(app: &App, contig: &Contig) -> Line<'static> {
             Style::new().fg(DIM),
         ),
         Span::styled(relation.to_string(), relation_style),
+        Span::styled(
+            contig
+                .qc
+                .review_reason
+                .as_deref()
+                .map(|reason| format!("   {reason}"))
+                .unwrap_or_default(),
+            Style::new().fg(ACCENT),
+        ),
     ])
 }
 
@@ -1299,9 +1313,10 @@ mod tests {
     fn two_lanes_stack_forward_above_reverse() {
         let mut forward = fixture();
         forward.file_name = "AW-1_63F.ab1".into();
+        forward.bases = Some("AACG".into());
         let mut reverse = fixture();
         reverse.file_name = "AW-1_1387R.ab1".into();
-        reverse.bases = Some("TGCA".into());
+        reverse.bases = Some("CGTT".into());
         let app = App::from_lanes(vec![Lane::new("F", forward), Lane::new("R", reverse)]);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();

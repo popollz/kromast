@@ -37,10 +37,18 @@ pub fn role(file_name: &str) -> Role {
         _ => return Role::Unknown,
     };
     match rest.last() {
-        Some(b'_' | b'-') => role,
+        Some(b'_' | b'-' | b' ') => role,
         Some(byte) if byte.is_ascii_digit() => role,
         _ => Role::Unknown,
     }
+}
+
+/// True when the two names identify one forward read and one reverse read.
+pub fn roles_certain(forward_name: &str, reverse_name: &str) -> bool {
+    matches!(
+        (role(forward_name), role(reverse_name)),
+        (Role::Forward, Role::Reverse) | (Role::Forward, Role::Unknown) | (Role::Unknown, Role::Reverse)
+    ) && role(forward_name) != role(reverse_name)
 }
 
 /// One trace stays a single lane. Two traces become forward then reverse.
@@ -77,7 +85,7 @@ fn order(first: Trace, second: Trace) -> (Trace, Trace) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, arrange, role};
+    use super::{Role, arrange, role, roles_certain};
     use crate::trace::Trace;
 
     fn named(file_name: &str) -> Trace {
@@ -111,6 +119,10 @@ mod tests {
             Role::Reverse
         );
         assert_eq!(role("mini.ab1"), Role::Unknown);
+        assert_eq!(role("Sample 12 F.ab1"), Role::Forward);
+        assert_eq!(role("Sample 12 R.ab1"), Role::Reverse);
+        assert!(roles_certain("sample_63F.ab1", "sample_1387R.ab1"));
+        assert!(!roles_certain("mini.ab1", "other.ab1"));
     }
 
     #[test]

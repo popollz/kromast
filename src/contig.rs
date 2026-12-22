@@ -1,11 +1,26 @@
 //! Consensus of a forward trace and a reverse trace.
 //!
-//! The reverse read is aligned as sequenced and as its reverse complement.
-//! The higher score wins, with a tie keeping the original orientation.
-//! Where the two calls disagree, the higher Phred value is the consensus.
+//! Orientation comes from a free-end alignment of the reverse read, as
+//! sequenced and as its reverse complement. A near-full overlap then keeps
+//! the end-to-end alignment when that alignment has at least as high an
+//! identity and no more dual-Q20 conflicts. A partial overlap keeps the
+//! free-end alignment. Where the two calls disagree, the higher Phred value
+//! is the consensus. An uncertain orientation or a weak overlap is marked
+//! for review; the candidate consensus is still returned.
 
-use crate::align::global_align;
+use crate::align::{Alignment, global_align, overlap_align};
 use crate::trace::Trace;
+
+/// Winning free-end score must beat the other orientation by at least this much.
+const MIN_ORIENTATION_MARGIN: i32 = 8;
+/// Overlap length divided by the shorter read. At or above this, the reads
+/// cover nearly the same span.
+const NEAR_FULL: f64 = 0.85;
+/// At or below this, the reads share only part of their length.
+const PARTIAL: f64 = 0.75;
+const MIN_OVERLAP: usize = 40;
+const MAX_Q20_CONFLICT_RATE: f64 = 0.05;
+const MAX_INTERNAL_GAP_RATE: f64 = 0.10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsensusCell {
@@ -13,7 +28,7 @@ pub struct ConsensusCell {
     pub base: char,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Contig {
     pub reverse_was_rc: bool,
     pub aligned_forward: String,
@@ -24,6 +39,25 @@ pub struct Contig {
     pub score: i32,
     pub disagreements: usize,
     pub cursor: usize,
+    pub qc: AssemblyQc,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssemblyQc {
+    pub method: &'static str,
+    pub overlap_ratio: f64,
+    pub overlap_length: usize,
+    pub overlap_identity: f64,
+    /// Identity on columns where both calls are A, C, G, or T.
+    pub called_identity: f64,
+    pub dual_q20_columns: usize,
+    pub dual_q20_conflicts: usize,
+    pub dual_q30_columns: usize,
+    pub dual_q30_conflicts: usize,
+    pub internal_gaps: usize,
+    pub orientation_margin: i32,
+    pub review_required: bool,
+    pub review_reason: Option<String>,
 }
 
 pub struct Built {
@@ -81,14 +115,18 @@ pub fn build(forward: &Trace, reverse: &Trace) -> Result<Built, String> {
         .filter(|bases| !bases.is_empty())
         .ok_or_else(|| "reverse read has no base calls".to_string())?;
 
-    let as_sequenced = global_align(forward_seq, reverse_seq);
     let complemented = reverse_complement(reverse_seq);
-    let flipped = global_align(forward_seq, &complemented);
-    let reverse_was_rc = flipped.score > as_sequenced.score;
-    let best = if reverse_was_rc {
-        flipped
+    let free_as = overlap_align(forward_seq, reverse_seq);
+    let free_rc = overlap_align(forward_seq, &complemented);
+    let as_score = free_as.score;
+    let rc_score = free_rc.score;
+    let reverse_was_rc = rc_score > as_score;
+    let orientation_margin = (rc_score - as_score).abs();
+    let winning_free_score = as_score.max(rc_score);
+    let free = if reverse_was_rc {
+        free_rc
     } else {
-        as_sequenced
+        free_as
     };
     let reverse_q = if reverse_was_rc {
         reverse.qualities.as_ref().map(|values| {
@@ -98,6 +136,33 @@ pub fn build(forward: &Trace, reverse: &Trace) -> Result<Built, String> {
         })
     } else {
         reverse.qualities.clone()
+    };
+    let shorter = forward_seq.len().min(reverse_seq.len()).max(1);
+    let free_qc = measure(&free, forward.qualities.as_deref(), reverse_q.as_deref());
+    let overlap_ratio = free_qc.overlap_length as f64 / shorter as f64;
+    let oriented_reverse_seq = if reverse_was_rc {
+        complemented.as_str()
+    } else {
+        reverse_seq
+    };
+    let (best, method, chosen) = if winning_free_score <= 0 {
+        let global = global_align(forward_seq, oriented_reverse_seq);
+        let global_qc = measure(
+            &global,
+            forward.qualities.as_deref(),
+            reverse_q.as_deref(),
+        );
+        (global, "global", global_qc)
+    } else {
+        choose_alignment(
+            forward_seq,
+            oriented_reverse_seq,
+            free,
+            free_qc,
+            overlap_ratio,
+            forward.qualities.as_deref(),
+            reverse_q.as_deref(),
+        )
     };
 
     let consensus = consensus_aligned(
@@ -114,6 +179,12 @@ pub fn build(forward: &Trace, reverse: &Trace) -> Result<Built, String> {
         &mapping.reverse_base_by_column,
     );
     let oriented_reverse = reverse_was_rc.then(|| orient_reverse(reverse));
+    let mut qc = chosen;
+    qc.method = method;
+    qc.overlap_ratio = overlap_ratio;
+    qc.orientation_margin = orientation_margin;
+    qc.review_reason = review_reason(orientation_margin, winning_free_score, &qc);
+    qc.review_required = qc.review_reason.is_some();
 
     Ok(Built {
         contig: Contig {
@@ -126,9 +197,183 @@ pub fn build(forward: &Trace, reverse: &Trace) -> Result<Built, String> {
             score: best.score,
             disagreements,
             cursor,
+            qc,
         },
         oriented_reverse,
     })
+}
+
+/// Mark a pair whose file names do not identify the forward and reverse reads.
+pub fn flag_uncertain_roles(contig: &mut Contig) {
+    if contig.qc.review_reason.is_none() {
+        contig.qc.review_reason = Some("read roles are uncertain".to_string());
+    }
+    contig.qc.review_required = true;
+}
+
+fn choose_alignment(
+    forward_seq: &str,
+    reverse_seq: &str,
+    free: Alignment,
+    free_qc: AssemblyQc,
+    overlap_ratio: f64,
+    forward_q: Option<&[u8]>,
+    reverse_q: Option<&[u8]>,
+) -> (Alignment, &'static str, AssemblyQc) {
+    if overlap_ratio <= PARTIAL {
+        return (free, "free-end", free_qc);
+    }
+    let global = global_align(forward_seq, reverse_seq);
+    let global_qc = measure(&global, forward_q, reverse_q);
+    if overlap_ratio >= NEAR_FULL {
+        if global_supported(&global_qc, &free_qc) {
+            return (global, "global", global_qc);
+        }
+        return (free, "free-end", free_qc);
+    }
+    if better_candidate(&global_qc, &free_qc) {
+        (global, "global", global_qc)
+    } else {
+        (free, "free-end", free_qc)
+    }
+}
+
+fn global_supported(global: &AssemblyQc, free: &AssemblyQc) -> bool {
+    global.dual_q20_conflicts <= free.dual_q20_conflicts
+        && global.overlap_identity + f64::EPSILON >= free.overlap_identity
+}
+
+fn better_candidate(global: &AssemblyQc, free: &AssemblyQc) -> bool {
+    if global.dual_q20_conflicts != free.dual_q20_conflicts {
+        return global.dual_q20_conflicts < free.dual_q20_conflicts;
+    }
+    global.overlap_identity > free.overlap_identity
+}
+
+fn review_reason(margin: i32, winning_score: i32, qc: &AssemblyQc) -> Option<String> {
+    if margin < MIN_ORIENTATION_MARGIN || margin.saturating_mul(10) < winning_score {
+        return Some("orientation is uncertain".to_string());
+    }
+    if qc.overlap_length < MIN_OVERLAP {
+        return Some("overlap is shorter than 40 bases".to_string());
+    }
+    if qc.dual_q20_columns > 0 {
+        let rate = qc.dual_q20_conflicts as f64 / qc.dual_q20_columns as f64;
+        if rate > MAX_Q20_CONFLICT_RATE {
+            return Some("dual-Q20 conflicts exceed 5% of the overlap".to_string());
+        }
+    }
+    if qc.called_identity < 0.90 {
+        return Some("overlap identity is below 90%".to_string());
+    }
+    let span = qc.overlap_length + qc.internal_gaps;
+    if span > 0 && (qc.internal_gaps as f64 / span as f64) > MAX_INTERNAL_GAP_RATE {
+        return Some("internal gaps exceed 10% of the overlap".to_string());
+    }
+    None
+}
+
+fn measure(alignment: &Alignment, forward_q: Option<&[u8]>, reverse_q: Option<&[u8]>) -> AssemblyQc {
+    let forward = alignment.aligned_a.as_bytes();
+    let reverse = alignment.aligned_b.as_bytes();
+    let n = forward.len().min(reverse.len());
+    let mut overlap = 0usize;
+    let mut matches = 0usize;
+    let mut called = 0usize;
+    let mut called_matches = 0usize;
+    let mut dual_q20_columns = 0usize;
+    let mut dual_q20_conflicts = 0usize;
+    let mut dual_q30_columns = 0usize;
+    let mut dual_q30_conflicts = 0usize;
+    let mut forward_index = 0usize;
+    let mut reverse_index = 0usize;
+    let mut gap_at = vec![false; n];
+    let mut called_at = vec![false; n];
+    for column in 0..n {
+        let forward_gap = forward[column] == b'-';
+        let reverse_gap = reverse[column] == b'-';
+        gap_at[column] = forward_gap || reverse_gap;
+        if !forward_gap && !reverse_gap {
+            overlap += 1;
+            let forward_base = normalize_base(forward[column] as char);
+            let reverse_base = normalize_base(reverse[column] as char);
+            let same = forward_base == reverse_base;
+            if same {
+                matches += 1;
+            }
+            if matches!(forward_base, 'A' | 'C' | 'G' | 'T')
+                && matches!(reverse_base, 'A' | 'C' | 'G' | 'T')
+            {
+                called_at[column] = true;
+                called += 1;
+                if same {
+                    called_matches += 1;
+                }
+            }
+            let left = forward_q.and_then(|values| values.get(forward_index)).copied();
+            let right = reverse_q.and_then(|values| values.get(reverse_index)).copied();
+            if let (Some(left), Some(right)) = (left, right) {
+                if left >= 20 && right >= 20 {
+                    dual_q20_columns += 1;
+                    if !same {
+                        dual_q20_conflicts += 1;
+                    }
+                }
+                if left >= 30 && right >= 30 {
+                    dual_q30_columns += 1;
+                    if !same {
+                        dual_q30_conflicts += 1;
+                    }
+                }
+            }
+        }
+        if !forward_gap {
+            forward_index += 1;
+        }
+        if !reverse_gap {
+            reverse_index += 1;
+        }
+    }
+    let internal_gaps = internal_gap_count(&gap_at, &called_at);
+    AssemblyQc {
+        method: "",
+        overlap_ratio: 0.0,
+        overlap_length: overlap,
+        overlap_identity: if overlap == 0 {
+            0.0
+        } else {
+            matches as f64 / overlap as f64
+        },
+        called_identity: if called == 0 {
+            0.0
+        } else {
+            called_matches as f64 / called as f64
+        },
+        dual_q20_columns,
+        dual_q20_conflicts,
+        dual_q30_columns,
+        dual_q30_conflicts,
+        internal_gaps,
+        orientation_margin: 0,
+        review_required: false,
+        review_reason: None,
+    }
+}
+
+fn internal_gap_count(gap_at: &[bool], called_at: &[bool]) -> usize {
+    let start = called_at
+        .iter()
+        .position(|called| *called)
+        .unwrap_or(called_at.len());
+    let end = called_at
+        .iter()
+        .rposition(|called| *called)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    if end <= start {
+        return 0;
+    }
+    gap_at[start..end].iter().filter(|gap| **gap).count()
 }
 
 impl Contig {
@@ -438,6 +683,14 @@ mod tests {
     use super::{build, orient_reverse, reverse_complement};
     use crate::trace::Trace;
 
+    /// A non-repeating read, so it is not its own reverse complement.
+    fn patterned(len: usize) -> String {
+        const PATTERN: &[u8] = b"AAGTCGCTAGCATTCGGACT";
+        (0..len)
+            .map(|index| PATTERN[index % PATTERN.len()] as char)
+            .collect()
+    }
+
     fn trace(bases: &str, qualities: &[u8]) -> Trace {
         let n = bases.chars().count();
         Trace {
@@ -491,47 +744,66 @@ mod tests {
 
     #[test]
     fn a_mismatch_takes_the_higher_quality_base() {
-        let forward = trace("AC", &[10, 50]);
-        let reverse = trace("AG", &[40, 10]);
+        let mut forward_seq = patterned(48);
+        let mut reverse_seq = forward_seq.clone();
+        forward_seq.replace_range(20..21, "A");
+        reverse_seq.replace_range(20..21, "G");
+        let mut forward_q = vec![40; 48];
+        let mut reverse_q = vec![40; 48];
+        forward_q[20] = 50;
+        reverse_q[20] = 10;
+        let forward = trace(&forward_seq, &forward_q);
+        let reverse = trace(&reverse_seq, &reverse_q);
         let built = build(&forward, &reverse).unwrap();
         assert!(!built.contig.reverse_was_rc);
-        assert_eq!(built.contig.sequence(), "AC");
+        assert_eq!(built.contig.sequence(), forward_seq);
         assert_eq!(built.contig.disagreements, 1);
 
-        let forward = trace("AC", &[10, 5]);
-        let reverse = trace("AG", &[40, 30]);
+        forward_q[20] = 5;
+        reverse_q[20] = 30;
+        let forward = trace(&forward_seq, &forward_q);
+        let reverse = trace(&reverse_seq, &reverse_q);
         let built = build(&forward, &reverse).unwrap();
-        assert_eq!(built.contig.sequence(), "AG");
+        assert_eq!(built.contig.sequence().as_bytes()[20], b'G');
     }
 
     #[test]
     fn an_equal_quality_mismatch_keeps_the_forward_base() {
-        let forward = trace("AC", &[20, 20]);
-        let reverse = trace("AG", &[20, 20]);
+        let mut forward_seq = patterned(48);
+        let mut reverse_seq = forward_seq.clone();
+        forward_seq.replace_range(20..21, "A");
+        reverse_seq.replace_range(20..21, "G");
+        let forward = trace(&forward_seq, &[20; 48]);
+        let reverse = trace(&reverse_seq, &[20; 48]);
         let built = build(&forward, &reverse).unwrap();
-        assert_eq!(built.contig.sequence(), "AC");
+        assert_eq!(built.contig.sequence(), forward_seq);
     }
 
     #[test]
     fn a_mismatch_without_quality_becomes_n() {
-        let mut forward = trace("A", &[20]);
-        let mut reverse = trace("G", &[20]);
+        let mut forward_seq = patterned(48);
+        let mut reverse_seq = forward_seq.clone();
+        forward_seq.replace_range(20..21, "A");
+        reverse_seq.replace_range(20..21, "G");
+        let mut forward = trace(&forward_seq, &[20; 48]);
+        let mut reverse = trace(&reverse_seq, &[20; 48]);
         forward.qualities = None;
         reverse.qualities = None;
         let built = build(&forward, &reverse).unwrap();
-        assert_eq!(built.contig.sequence(), "N");
+        assert_eq!(built.contig.sequence().as_bytes()[20], b'N');
     }
 
     #[test]
     fn a_one_sided_gap_keeps_the_present_base() {
-        let forward = trace("AT", &[30, 10]);
-        let reverse = trace("A", &[40]);
+        let reverse_seq = patterned(48);
+        let mut forward_seq = reverse_seq.clone();
+        forward_seq.insert(20, 'T');
+        let forward = trace(&forward_seq, &vec![30; 49]);
+        let reverse = trace(&reverse_seq, &vec![40; 48]);
         let built = build(&forward, &reverse).unwrap();
-        assert_eq!(built.contig.aligned_forward, "AT");
-        assert_eq!(built.contig.aligned_reverse, "A-");
-        assert_eq!(built.contig.sequence(), "AT");
-        assert_eq!(built.contig.forward_base_by_column, vec![Some(0), Some(1)]);
-        assert_eq!(built.contig.reverse_base_by_column, vec![Some(0), None]);
+        assert_eq!(built.contig.sequence(), forward_seq);
+        assert_eq!(built.contig.aligned_forward.matches('-').count(), 0);
+        assert_eq!(built.contig.aligned_reverse.matches('-').count(), 1);
     }
 
     #[test]
@@ -551,22 +823,30 @@ mod tests {
 
     #[test]
     fn edits_replace_adopt_and_delete_without_losing_columns() {
-        let forward = trace("AC", &[10, 5]);
-        let reverse = trace("AG", &[40, 30]);
+        let mut forward_seq = patterned(48);
+        let mut reverse_seq = forward_seq.clone();
+        forward_seq.replace_range(20..21, "C");
+        reverse_seq.replace_range(20..21, "G");
+        let mut forward_q = vec![40; 48];
+        let mut reverse_q = vec![40; 48];
+        forward_q[20] = 5;
+        reverse_q[20] = 30;
+        let forward = trace(&forward_seq, &forward_q);
+        let reverse = trace(&reverse_seq, &reverse_q);
         let mut contig = build(&forward, &reverse).unwrap().contig;
-        assert_eq!(contig.sequence(), "AG");
-        contig.move_cursor(1);
+        assert_eq!(contig.sequence().as_bytes()[20], b'G');
+        contig.cursor = 20;
         assert!(contig.adopt_forward(&forward));
         assert_eq!(contig.current_base(), Some('C'));
         assert!(contig.adopt_reverse(&reverse));
         assert_eq!(contig.current_base(), Some('G'));
         contig.set_base('t');
         assert_eq!(contig.current_base(), Some('T'));
-        let column = contig.cells[1].column;
+        let column = contig.cells[20].column;
         contig.delete_base();
-        assert_eq!(contig.sequence(), "A");
-        assert_eq!(contig.cells[0].column, 0);
-        assert_ne!(column, contig.cells[0].column);
+        assert_eq!(contig.len(), 47);
+        assert_eq!(contig.cells[19].column, 19);
+        assert_ne!(column, contig.cells[19].column);
         contig.cursor = 0;
         contig.jump_disagreement(1);
         assert_eq!(contig.cursor, 0);
@@ -574,8 +854,9 @@ mod tests {
 
     #[test]
     fn a_sanger_length_pair_assembles() {
-        let forward = trace(&"ACGT".repeat(300), &vec![40; 1200]);
-        let reverse = trace(&"ACGT".repeat(300), &vec![30; 1200]);
+        let sequence = patterned(1200);
+        let forward = trace(&sequence, &vec![40; 1200]);
+        let reverse = trace(&sequence, &vec![30; 1200]);
         let started = std::time::Instant::now();
         let built = build(&forward, &reverse).unwrap();
         assert!(
@@ -585,16 +866,60 @@ mod tests {
         );
         assert!(built.contig.len() > 1000);
         assert!(built.contig.score > 0);
+        assert_eq!(built.contig.qc.method, "global");
+        assert!(!built.contig.qc.review_required);
+    }
+
+    #[test]
+    fn a_partial_overlap_keeps_the_free_end_alignment() {
+        let overlap = patterned(80);
+        let forward_seq = format!("{}{}", "CAGT".repeat(15), overlap);
+        let oriented_reverse = format!("{}{}", overlap, "GTCA".repeat(15));
+        let reverse_seq = reverse_complement(&oriented_reverse);
+        let mut forward_q = vec![10; forward_seq.len()];
+        forward_q[60..].fill(40);
+        let reverse_q = vec![40; reverse_seq.len()];
+        let forward = trace(&forward_seq, &forward_q);
+        let reverse = trace(&reverse_seq, &reverse_q);
+        let built = build(&forward, &reverse).unwrap();
+        assert!(built.contig.reverse_was_rc);
+        assert_eq!(built.contig.qc.method, "free-end");
+        assert!(built.contig.qc.overlap_ratio < 0.75);
+        assert!((built.contig.qc.overlap_identity - 1.0).abs() < f64::EPSILON);
+        assert_eq!(built.contig.qc.dual_q20_conflicts, 0);
+        assert!(!built.contig.qc.review_required);
+        assert!(built.contig.sequence().contains(&overlap));
+        assert!(built.contig.sequence().starts_with(&"CAGT".repeat(15)));
+        assert_eq!(
+            built.contig.qc.dual_q20_columns,
+            built.contig.qc.overlap_length
+        );
+    }
+
+    #[test]
+    fn a_weak_overlap_is_marked_for_review() {
+        let forward_seq = patterned(80);
+        let reverse_seq = forward_seq.replace('A', "T");
+        let forward = trace(&forward_seq, &vec![40; 80]);
+        let reverse = trace(&reverse_seq, &vec![40; reverse_seq.len()]);
+        let built = build(&forward, &reverse).unwrap();
+        assert!(built.contig.qc.review_required);
     }
 
     #[test]
     fn jump_lands_on_the_next_disagreement() {
-        let forward = trace("ACGT", &[40, 40, 40, 40]);
-        let reverse = trace("AGTT", &[40, 10, 40, 10]);
+        let forward_seq = patterned(48);
+        let mut reverse_seq = forward_seq.clone();
+        reverse_seq.replace_range(20..21, "A");
+        if reverse_seq.as_bytes()[20] == forward_seq.as_bytes()[20] {
+            reverse_seq.replace_range(20..21, "C");
+        }
+        let forward = trace(&forward_seq, &[40; 48]);
+        let reverse = trace(&reverse_seq, &[40; 48]);
         let mut contig = build(&forward, &reverse).unwrap().contig;
         contig.cursor = 0;
         contig.jump_disagreement(1);
         assert!(contig.column_disagrees(contig.cells[contig.cursor].column));
-        assert_ne!(contig.cursor, 0);
+        assert_eq!(contig.cursor, 20);
     }
 }
